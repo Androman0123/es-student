@@ -1,20 +1,23 @@
 #pragma once
 
-#include <stdbool.h>
-#include <stdint.h>
-
-#define PROFILING_STOPWATCH_COUNT 8
-
 #ifndef PROFILING_ENABLED
 #define PROFILING_ENABLED 1
 #endif
 
 
-/* 32-bit sum overflows after about 71 minutes of accumulated microseconds. */
-typedef struct {
+#include <stdbool.h>
+#include <stdint.h>
+
+// Сумма замеров хранится в uint32_t. Переполнение возможно
+// примерно через 71 минуту накопленного времени замеров.
+
+#define PROFILING_STOPWATCH_COUNT 8u
+
+typedef struct
+{
     const char *name;
     uint32_t count;
-    float mean_us;
+    double mean_us;
     uint32_t max_us;
 } profiling_result_t;
 
@@ -28,4 +31,3 @@ void profiling_stop(uint32_t id);
 #endif
 bool profiling_get(uint32_t id, profiling_result_t *result);
 void profiling_reset(void);
-

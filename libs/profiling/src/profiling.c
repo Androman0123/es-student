@@ -1,79 +1,87 @@
+#include "systime/systime.h"
 #include "profiling/profiling.h"
-#include "pico/stdlib.h"
-#include <stddef.h>
 
-typedef struct {
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct
+{
     const char *name;
-    uint32_t started_us;
-    uint32_t total_us;
+    uint64_t start_us;
+    uint32_t sum_us;
     uint32_t count;
     uint32_t max_us;
+    bool running;
 } stopwatch_t;
 
-static stopwatch_t stopwatches[PROFILING_STOPWATCH_COUNT];
+static stopwatch_t sw[PROFILING_STOPWATCH_COUNT];
 
 void profiling_stopwatch_init(uint32_t id, const char *name)
 {
     if (id >= PROFILING_STOPWATCH_COUNT)
-    {
         return;
-    }
-    stopwatches[id].name = name;
-    stopwatches[id].started_us = 0;
-    stopwatches[id].total_us = 0;
-    stopwatches[id].count = 0;
-    stopwatches[id].max_us = 0;
+
+    sw[id] = (stopwatch_t){0};
+    sw[id].name = name;
 }
 
 #if PROFILING_ENABLED
 void profiling_start(uint32_t id)
 {
-    if (id < PROFILING_STOPWATCH_COUNT && stopwatches[id].name != NULL)
+    if (id >= PROFILING_STOPWATCH_COUNT ||
+        sw[id].name == NULL || sw[id].running)
+        return;
 
-    {
-        stopwatches[id].started_us = time_us_32();
-    }
-   
+    sw[id].start_us = systime_us();
+    sw[id].running = true;
 }
 
 void profiling_stop(uint32_t id)
 {
-    if (id >= PROFILING_STOPWATCH_COUNT || stopwatches[id].name == NULL)
-    {
+    if (id >= PROFILING_STOPWATCH_COUNT || !sw[id].running)
         return;
-    }
 
-    uint32_t elapsed_us = time_us_32() - stopwatches[id].started_us;
-    stopwatches[id].total_us += elapsed_us;
-    stopwatches[id].count++;
-    if (elapsed_us > stopwatches[id].max_us)
-    {
-        stopwatches[id].max_us = elapsed_us;
-    }
+    uint64_t elapsed = systime_us() - sw[id].start_us;
+    sw[id].running = false;
+
+    uint32_t duration = elapsed > UINT32_MAX
+                        ? UINT32_MAX : (uint32_t)elapsed;
+
+    sw[id].count++;
+    sw[id].sum_us += duration;
+
+    if (duration > sw[id].max_us)
+        sw[id].max_us = duration;
 }
+
 #endif
 
 bool profiling_get(uint32_t id, profiling_result_t *result)
 {
-    if (id >= PROFILING_STOPWATCH_COUNT || stopwatches[id].name == NULL)
-    {
+    if (id >= PROFILING_STOPWATCH_COUNT ||
+        result == NULL || sw[id].name == NULL)
         return false;
-    }
 
-    result->name = stopwatches[id].name;
-    result->count = stopwatches[id].count;
-    result->mean_us = stopwatches[id].count == 0 ? 0.0f :
-                      (float)stopwatches[id].total_us / stopwatches[id].count;
-    result->max_us = stopwatches[id].max_us;
+    result->name = sw[id].name;
+    result->count = sw[id].count;
+    result->max_us = sw[id].max_us;
+    result->mean_us = sw[id].count
+        ? (double)sw[id].sum_us / sw[id].count : 0.0;
+
     return true;
 }
 
 void profiling_reset(void)
 {
-    for (uint32_t id = 0; id < PROFILING_STOPWATCH_COUNT; id++)
+    uint64_t now = systime_us();
+
+    for (uint32_t i = 0; i < PROFILING_STOPWATCH_COUNT; i++)
     {
-        stopwatches[id].total_us = 0;
-        stopwatches[id].count = 0;
-        stopwatches[id].max_us = 0;
+        sw[i].count = 0;
+        sw[i].sum_us = 0;
+        sw[i].max_us = 0;
+
+        if (sw[i].running)
+            sw[i].start_us = now;
     }
 }
