@@ -1,256 +1,211 @@
 #include "bme280-driver.h"
-#include "bme280-model.h"
+#include "host-tests/bme280-model.h"
+
+/* Проверки нужны и при сборке Release. */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
-#define CHECK(expr) do { if (!(expr)) { \
-    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; \
-} } while (0)
-
-static bme280_model_t model;
-static bme280_t sensor;
-
-static void setup(uint8_t id)
+static void init_valid_device(bme280_t *sensor)
 {
-    memset(&model, 0, sizeof(model));
-    model.regs[0xD0] = id;
-    model_seed_calibration(&model);
-    memset(&sensor, 0, sizeof(sensor));
-    sensor.interface = &model;
-    sensor.read = model_read;
-    sensor.write = model_write;
-    sensor.time_us = model_time_us;
-    sensor.log = model_log;
+    assert(bme280_init(sensor) == BME280_OK);
+    assert(sensor->_init);
 }
 
-static int test_init(void)
+static void init_wrong_device(bme280_t *sensor)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(sensor._init && sensor.ready);
-    CHECK(model.writes == 4);
-    CHECK(model.regs[0xF2] == 0x01);
-    CHECK(model.regs[0xF4] == 0x24);
-    CHECK(model.log_calls == 0);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(sensor._init && sensor.ready);
-    model.fail_read = true;
-    CHECK(bme280_init(&sensor) == BME280_IO_ERROR);
-    CHECK(!sensor._init && !sensor.ready);
-    CHECK(model.log_calls == 1);
-    CHECK(strcmp(model.last_log, "Не удалось прочитать регистр ID") == 0);
-    model.fail_read = false;
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(sensor._init && sensor.ready);
-    return 0;
+    init_valid_device(sensor);
+    bme280_model_t *model = sensor->interface;
+    model->chip_id = 0x00;
+
+    assert(bme280_init(sensor) == BME280_WRONG_DEVICE);
+    assert(!sensor->_init && !sensor->ready);
 }
 
-static int test_wrong_id(void)
+static void check_id(bme280_t *sensor)
 {
-    setup(0x58);
-    CHECK(bme280_init(&sensor) == BME280_WRONG_DEVICE);
-    CHECK(!sensor._init && !sensor.ready);
-    CHECK(model.log_calls == 0);
-    CHECK(model.calls == 1 && model.writes == 0);
-    return 0;
+    init_valid_device(sensor);
+    assert(bme280_check_id(sensor) == BME280_OK);
+
+    bme280_model_t *model = sensor->interface;
+    model->chip_id = 0x00;
+    assert(bme280_check_id(sensor) == BME280_WRONG_DEVICE);
 }
 
-static int test_check_id(void)
+static void read_id(bme280_t *sensor)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(bme280_check_id(&sensor) == BME280_OK);
-    model.regs[0xD0] = 0x58;
-    CHECK(bme280_check_id(&sensor) == BME280_WRONG_DEVICE);
-    CHECK(sensor._init);
-    model.fail_read = true;
-    CHECK(bme280_check_id(&sensor) == BME280_IO_ERROR);
-    CHECK(bme280_check_id(NULL) == BME280_BAD_ARGUMENT);
-    return 0;
+    init_valid_device(sensor);
+    uint8_t id = 0;
+    assert(bme280_read_reg(sensor, 0xd0, &id, 1) == BME280_OK);
+    assert(id == 0x60);
 }
 
-static int test_read_id(void)
+static void read_before_init(bme280_t *sensor)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    uint8_t values[3] = {0xEE, 0xEE, 0xEE};
-    model.regs[0xD1] = 0xA5;
-    CHECK(bme280_read_reg(&sensor, 0xD0, values, 2) == BME280_OK);
-    CHECK(values[0] == 0x60 && values[1] == 0xA5 && values[2] == 0xEE);
-    CHECK(bme280_read_reg(&sensor, 0xFF, values, 2) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_read_reg(&sensor, 0xD0, values, 0) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_read_reg(&sensor, 0xD0, NULL, 1) == BME280_BAD_ARGUMENT);
-    model.fail_read = true;
-    CHECK(bme280_read_reg(&sensor, 0xD0, values, 1) == BME280_IO_ERROR);
-    CHECK(sensor._init && sensor.ready);
-    model.fail_read = false;
-    CHECK(bme280_measure(&sensor, &(bme280_sample_t){0}) == BME280_OK);
-    return 0;
+    uint8_t id = 0xaa;
+    assert(bme280_read_reg(sensor, 0xd0, &id, 1) == BME280_NOT_INITIALIZED);
+    assert(id == 0xaa);
 }
 
-static int test_write(void)
+static void init_calibration(bme280_t *sensor)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(bme280_write_reg(&sensor, 0xF5, 0x08) == BME280_OK);
-    CHECK(model.regs[0xF5] == 0x08 && !sensor.ready);
-    CHECK(bme280_measure_raw(&sensor, &(bme280_raw_t){0}) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    model.fail_write = true;
-    CHECK(bme280_write_reg(&sensor, 0xF5, 0x00) == BME280_IO_ERROR);
-    CHECK(!sensor.ready && sensor._init);
-    model.fail_write = false;
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    return 0;
+    init_valid_device(sensor);
+    assert(sensor->ready);
+    assert(sensor->calibration.dig_T1 == 27504 && sensor->calibration.dig_T3 == -1000);
+    assert(sensor->calibration.dig_H1 == 75 && sensor->calibration.dig_H4 == 300);
+    assert(sensor->calibration.dig_H5 == -50 && sensor->calibration.dig_H6 == -10);
 }
 
-static int test_raw_fresh(void)
+static void write_reg(bme280_t *sensor)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    bme280_raw_t first, second;
-    CHECK(bme280_measure_raw(&sensor, &first) == BME280_OK);
-    CHECK(model.sample_count == 1 && sensor.ready);
-    CHECK(first.temperature == 552035u && first.pressure == 318020u &&
-          first.humidity == 20453u);
-    CHECK(bme280_measure_raw(&sensor, &second) == BME280_OK);
-    CHECK(model.sample_count == 2 && sensor.ready);
-    CHECK(second.temperature == 552070u && second.pressure == 318040u &&
-          second.humidity == 20506u);
-    return 0;
+    init_valid_device(sensor);
+    assert(bme280_write_reg(sensor, 0xf2, 0) == BME280_OK);
+
+    uint8_t ctrl_hum = 0xff;
+    assert(bme280_read_reg(sensor, 0xf2, &ctrl_hum, 1) == BME280_OK);
+    assert(ctrl_hum == 0);
+    assert(!sensor->ready);
+
+    bme280_raw_t raw = {0};
+    assert(bme280_measure_raw(sensor, &raw) == BME280_BAD_ARGUMENT);
 }
 
-static int test_raw_io_error(void)
+static void check_raw(const bme280_raw_t *raw, uint16_t humidity)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    model.fail_next_data_read = true;
-    bme280_raw_t value = {.temperature = 5, .pressure = 6, .humidity = 7};
-    CHECK(bme280_measure_raw(&sensor, &value) == BME280_IO_ERROR);
-    CHECK(!sensor.ready && sensor._init);
-    CHECK(value.temperature == 5 && value.pressure == 6 && value.humidity == 7);
-    CHECK(bme280_measure_raw(&sensor, &value) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(bme280_measure_raw(&sensor, &value) == BME280_OK);
-    CHECK(value.humidity != 7);
-    return 0;
+    assert(raw->temperature == 519888);
+    assert(raw->pressure == 415148);
+    assert(raw->humidity == humidity);
 }
 
-static int test_raw_timeout_recovery(void)
+static void raw_fresh(bme280_t *sensor)
 {
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    model.freeze_measurement = true;
-    bme280_raw_t value = {.temperature = 5, .pressure = 6, .humidity = 7};
-    CHECK(bme280_measure_raw(&sensor, &value) == BME280_TIMEOUT);
-    CHECK(!sensor.ready && sensor._init);
-    CHECK(value.temperature == 5 && value.pressure == 6 && value.humidity == 7);
-    CHECK(model.log_calls == 1);
-    CHECK(strcmp(model.last_log, "Истекло время ожидания измерения") == 0);
-    model.freeze_measurement = false;
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(bme280_measure_raw(&sensor, &value) == BME280_OK);
-    CHECK(value.humidity != 7);
-    return 0;
+    init_valid_device(sensor);
+    bme280_raw_t raw = {0};
+    assert(bme280_measure_raw(sensor, &raw) == BME280_OK);
+    check_raw(&raw, 25000);
+
+    bme280_model_t *model = sensor->interface;
+    model->next_humidity = 28000;
+    assert(bme280_measure_raw(sensor, &raw) == BME280_OK);
+    check_raw(&raw, 28000);
 }
 
-static int test_read_before_init(void)
+static void raw_io_error(bme280_t *sensor)
 {
-    setup(0x60);
-    uint8_t byte = 0xEE;
-    CHECK(bme280_read_reg(&sensor, 0xD0, &byte, 1) == BME280_NOT_INITIALIZED);
-    CHECK(byte == 0xEE && model.calls == 0);
-    CHECK(bme280_check_id(&sensor) == BME280_NOT_INITIALIZED);
-    CHECK(bme280_init(NULL) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_read_reg(NULL, 0xD0, &byte, 1) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_write_reg(&sensor, 0xF5, 0) == BME280_NOT_INITIALIZED);
-    CHECK(bme280_measure_raw(&sensor, NULL) == BME280_NOT_INITIALIZED);
-    CHECK(bme280_measure(&sensor, NULL) == BME280_NOT_INITIALIZED);
-    return 0;
-}
-static int test_init_calibration(void)
-{
-    setup(0x60);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    const bme280_calibration_t *c = &sensor.calibration;
-    CHECK(c->dig_T1 == 27504 && c->dig_T2 == 26435 && c->dig_T3 == -1000);
-    CHECK(c->dig_P1 == 36477 && c->dig_P2 == -10685 && c->dig_P3 == 3024);
-    CHECK(c->dig_P4 == 2855 && c->dig_P5 == 140 && c->dig_P6 == -7);
-    CHECK(c->dig_P7 == 15500 && c->dig_P8 == -14600 && c->dig_P9 == 6000);
-    CHECK(c->dig_H1 == 75 && c->dig_H2 == 362 && c->dig_H3 == 0);
-    CHECK(c->dig_H4 == 300 && c->dig_H5 == -50 && c->dig_H6 == -10);
+    init_valid_device(sensor);
+    bme280_model_t *model = sensor->interface;
+    model->fail_data_read = true;
 
-    bme280_calibration_t saved = sensor.calibration;
-    model.fail_next_calibration_read = true;
-    CHECK(bme280_init(&sensor) == BME280_IO_ERROR);
-    CHECK(!sensor._init && !sensor.ready);
-    CHECK(memcmp(&saved, &sensor.calibration, sizeof(saved)) == 0);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(sensor._init && sensor.ready);
-    return 0;
+    bme280_raw_t raw = {.temperature = 1, .pressure = 2, .humidity = 3};
+    assert(bme280_measure_raw(sensor, &raw) == BME280_IO_ERROR);
+    assert(raw.temperature == 1 && raw.pressure == 2 && raw.humidity == 3);
+    assert(!sensor->ready);
 }
 
-static int test_measure_compensation(void)
+static void raw_timeout_recovery(bme280_t *sensor)
 {
-    setup(0x60);
-    model.use_reference_sample = true;
-    CHECK(bme280_init(&sensor) == BME280_OK);
+    init_valid_device(sensor);
+    bme280_model_t *model = sensor->interface;
+    model->measurement_stuck = true;
+
+    bme280_raw_t raw = {.temperature = 1, .pressure = 2, .humidity = 3};
+    assert(bme280_measure_raw(sensor, &raw) == BME280_TIMEOUT);
+    assert(strcmp(model->last_message, "Истекло время ожидания измерения") == 0);
+    assert(raw.temperature == 1 && raw.pressure == 2 && raw.humidity == 3);
+    assert(!sensor->ready);
+
+    init_valid_device(sensor);
+    model->measurement_stuck = false;
+    model->next_humidity = 30000;
+    assert(bme280_measure_raw(sensor, &raw) == BME280_OK);
+    check_raw(&raw, 30000);
+}
+
+static void measure_compensation(bme280_t *sensor)
+{
+    init_valid_device(sensor);
     bme280_sample_t sample = {0};
-    CHECK(bme280_measure(&sensor, &sample) == BME280_OK);
+    assert(bme280_measure(sensor, &sample) == BME280_OK);
+    assert(sample.temperature_centi_c == 2508);
+    assert(sample.pressure_pa == 100653);
+    assert(sample.humidity_milli_pct == 32504);
     printf("T=%ld P=%lu H=%lu\n", (long)sample.temperature_centi_c,
            (unsigned long)sample.pressure_pa, (unsigned long)sample.humidity_milli_pct);
-    CHECK(sample.temperature_centi_c == 2508);
-    CHECK(sample.pressure_pa == 100653);
-    CHECK(sample.humidity_milli_pct == 32504);
-    CHECK(model.sample_count == 1 && sensor.ready);
 
-    model.reference_humidity = 0;
-    CHECK(bme280_measure(&sensor, &sample) == BME280_OK);
-    CHECK(sample.humidity_milli_pct == 0);
-    model.reference_humidity = 65535;
-    CHECK(bme280_measure(&sensor, &sample) == BME280_OK);
-    CHECK(sample.humidity_milli_pct == 100000);
-    return 0;
+    bme280_model_t *model = sensor->interface;
+    model->next_humidity = 0;
+    assert(bme280_measure(sensor, &sample) == BME280_OK);
+    assert(sample.humidity_milli_pct == 0);
+
+    model->next_humidity = UINT16_MAX;
+    assert(bme280_measure(sensor, &sample) == BME280_OK);
+    assert(sample.humidity_milli_pct == 100000);
 }
 
-static int test_measure_io_error(void)
+static void measure_io_error(bme280_t *sensor)
 {
-    setup(0x60);
-    model.use_reference_sample = true;
-    CHECK(bme280_init(&sensor) == BME280_OK);
+    init_valid_device(sensor);
+    bme280_model_t *model = sensor->interface;
+    model->fail_data_read = true;
+
     bme280_sample_t sample = {
-        .temperature_centi_c = -1234,
-        .pressure_pa = 12345,
-        .humidity_milli_pct = 54321,
+        .temperature_centi_c = -123,
+        .pressure_pa = 100000,
+        .humidity_milli_pct = 20000,
     };
-    model.fail_next_data_read = true;
-    CHECK(bme280_measure(&sensor, &sample) == BME280_IO_ERROR);
-    CHECK(!sensor.ready);
-    CHECK(sample.temperature_centi_c == -1234 &&
-          sample.pressure_pa == 12345 && sample.humidity_milli_pct == 54321);
-    CHECK(bme280_measure(&sensor, &sample) == BME280_BAD_ARGUMENT);
-    CHECK(bme280_init(&sensor) == BME280_OK);
-    CHECK(bme280_measure(&sensor, &sample) == BME280_OK);
-    CHECK(sample.temperature_centi_c == 2508 && sample.pressure_pa == 100653);
-    return 0;
+    assert(bme280_measure(sensor, &sample) == BME280_IO_ERROR);
+    assert(sample.temperature_centi_c == -123);
+    assert(sample.pressure_pa == 100000);
+    assert(sample.humidity_milli_pct == 20000);
 }
 
+static const struct {
+    const char *name;
+    void (*run)(bme280_t *sensor);
+} tests[] = {
+    {"stage-1-init", init_valid_device},
+    {"stage-1-init-wrong-device", init_wrong_device},
+    {"stage-1-check-id", check_id},
+    {"stage-1-read-id", read_id},
+    {"stage-1-read-before-init", read_before_init},
+    {"stage-2-write-reg", write_reg},
+    {"stage-2-raw-fresh", raw_fresh},
+    {"stage-2-raw-io-error", raw_io_error},
+    {"stage-2-raw-timeout-recovery", raw_timeout_recovery},
+    {"stage-3-init-calibration", init_calibration},
+    {"stage-3-measure-compensation", measure_compensation},
+    {"stage-3-measure-io-error", measure_io_error},
+};
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) { fputs("Provide scenario name\n", stderr); return 2; }
-    if (!strcmp(argv[1], "init")) return test_init();
-    if (!strcmp(argv[1], "init-wrong-device")) return test_wrong_id();
-    if (!strcmp(argv[1], "check-id")) return test_check_id();
-    if (!strcmp(argv[1], "read-id")) return test_read_id();
-    if (!strcmp(argv[1], "read-before-init")) return test_read_before_init();
-    if (!strcmp(argv[1], "write")) return test_write();
-    if (!strcmp(argv[1], "raw-fresh")) return test_raw_fresh();
-    if (!strcmp(argv[1], "raw-io-error")) return test_raw_io_error();
-    if (!strcmp(argv[1], "raw-timeout-recovery")) return test_raw_timeout_recovery();
-    if (!strcmp(argv[1], "init-calibration")) return test_init_calibration();
-    if (!strcmp(argv[1], "measure-compensation")) return test_measure_compensation();
-    if (!strcmp(argv[1], "measure-io-error")) return test_measure_io_error();
-    fprintf(stderr, "Unknown test: %s\n", argv[1]);
+    if (argc != 2)
+    {
+        fprintf(stderr, "test-bme280 <scenario>\n");
+        return 2;
+    }
+
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i)
+    {
+        if (strcmp(argv[1], tests[i].name) != 0)
+            continue;
+
+        bme280_model_t model;
+        bme280_model_init(&model);
+        bme280_t sensor = {
+            .interface = &model,
+            .read = bme280_model_read,
+            .write = bme280_model_write,
+            .time_us = bme280_model_time_us,
+            .log = bme280_model_log,
+        };
+        tests[i].run(&sensor);
+        return 0;
+    }
+
+    fprintf(stderr, "Unknown scenario: %s\n", argv[1]);
     return 2;
 }

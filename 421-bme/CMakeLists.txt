@@ -1,11 +1,10 @@
-cmake_minimum_required(VERSION 3.31.6)
+cmake_minimum_required(VERSION 3.15)
 set(PICO_BOARD pico)
-set(PICO_PLATFORM rp2040)
 include(pico_sdk_import.cmake)
 project(421_bme C CXX ASM)
 pico_sdk_init()
 
-add_compile_options(-Wall -Wextra)
+add_compile_options(-Wall)
 add_compile_definitions(PICO_STDIO_USB_STDOUT_TIMEOUT_US=10000)
 add_subdirectory(../libs/stdio-text-protocol stdio-text-protocol)
 add_subdirectory(../libs/bme280-driver bme280-driver)

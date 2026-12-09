@@ -1,133 +1,153 @@
 #include "bme280-model.h"
+
+#include <stdio.h>
 #include <string.h>
 
-// Deliberately not instantaneous: a forced conversion completes after 7.5 ms.
-static void refresh(bme280_model_t *model)
-{
-    if (model->resetting && !model->freeze_reset &&
-        model->now_us >= model->reset_finish_us)
-    {
-        model->resetting = false;
-        model->regs[0xF3] &= (uint8_t)~0x01u;
-    }
+enum {
+    CAL_TP_H1 = 0x88,
+    CHIP_ID = 0xd0,
+    RESET = 0xe0,
+    CAL_H2_H6 = 0xe1,
+    CTRL_HUM = 0xf2,
+    STATUS = 0xf3,
+    CTRL_MEAS = 0xf4,
+    CONFIG = 0xf5,
+    PRESS = 0xf7,
+    TEMP = 0xfa,
+    HUM = 0xfd,
 
-    if (model->measuring && !model->freeze_measurement &&
-        model->now_us >= model->measurement_finish_us)
+    IM_UPDATE = 1,
+    MEASURING = 1 << 3,
+    MODE_MASK = 3,
+    RESET_US = 3000,
+    MEASUREMENT_US = 9000,
+    CLOCK_STEP_US = 100,
+};
+
+static const uint8_t cal_tp_h1[] = {
+    0x70, 0x6b, 0x43, 0x67, 0x18, 0xfc, 0x7d, 0x8e, 0x43, 0xd6,
+    0xd0, 0x0b, 0x27, 0x0b, 0x8c, 0x00, 0xf9, 0xff, 0x8c, 0x3c,
+    0xf8, 0xc6, 0x70, 0x17, 0x00, 0x4b,
+};
+static const uint8_t cal_h2_h6[] = {0x6a, 1, 0, 0x12, 0xec, 0xfc, 0xf6};
+
+static void load_calibration(bme280_model_t *model)
+{
+    memcpy(model->registers + CAL_TP_H1, cal_tp_h1, sizeof cal_tp_h1);
+    memcpy(model->registers + CAL_H2_H6, cal_h2_h6, sizeof cal_h2_h6);
+}
+
+static void reset_registers(bme280_model_t *model)
+{
+    memset(model->registers, 0, sizeof model->registers);
+    model->registers[CHIP_ID] = model->chip_id;
+    model->registers[PRESS] = 0x80;
+    model->registers[TEMP] = 0x80;
+    model->registers[HUM] = 0x80;
+}
+
+void bme280_model_init(bme280_model_t *model)
+{
+    *model = (bme280_model_t){.chip_id = 0x60, .next_humidity = 25000};
+    reset_registers(model);
+    load_calibration(model);
+}
+
+static void update(bme280_model_t *model)
+{
+    uint8_t *regs = model->registers;
+    if (model->now_us < model->ready_at_us)
+        return;
+
+    if (regs[STATUS] & IM_UPDATE)
     {
-        model->measuring = false;
-        model->regs[0xF3] &= (uint8_t)~0x08u;
-        model->regs[0xF4] &= (uint8_t)~0x03u;
-        ++model->sample_count;
-        const uint32_t pressure = model->use_reference_sample
-            ? 415148u : 318000u + model->sample_count * 20u;
-        const uint32_t temperature = model->use_reference_sample
-            ? 519888u : 552000u + model->sample_count * 35u;
-        const uint16_t humidity = model->use_reference_sample
-            ? model->reference_humidity
-            : (uint16_t)(20400u + model->sample_count * 53u);
-        model->regs[0xF7] = (uint8_t)(pressure >> 12);
-        model->regs[0xF8] = (uint8_t)(pressure >> 4);
-        model->regs[0xF9] = (uint8_t)(pressure << 4);
-        model->regs[0xFA] = (uint8_t)(temperature >> 12);
-        model->regs[0xFB] = (uint8_t)(temperature >> 4);
-        model->regs[0xFC] = (uint8_t)(temperature << 4);
-        model->regs[0xFD] = (uint8_t)(humidity >> 8);
-        model->regs[0xFE] = (uint8_t)humidity;
+        load_calibration(model);
+        regs[STATUS] = 0;
+    }
+    if ((regs[STATUS] & MEASURING) && !model->measurement_stuck)
+    {
+        const uint8_t pressure[] = {0x65, 0x5a, 0xc0};
+        const uint8_t temperature[] = {0x7e, 0xed, 0x00};
+        if (regs[CTRL_MEAS] & 0x1c)
+            memcpy(regs + PRESS, pressure, sizeof pressure);
+        if (regs[CTRL_MEAS] & 0xe0)
+            memcpy(regs + TEMP, temperature, sizeof temperature);
+        if (regs[CTRL_HUM] & 7)
+        {
+            regs[HUM] = (uint8_t)(model->next_humidity >> 8);
+            regs[HUM + 1] = (uint8_t)model->next_humidity;
+        }
+        regs[CTRL_MEAS] &= (uint8_t)~MODE_MASK;
+        regs[STATUS] = 0;
     }
 }
 
-uint64_t model_time_us(void *ctx)
+bool bme280_model_read(void *context, uint8_t reg, uint8_t *buffer, size_t length)
 {
-    bme280_model_t *model = ctx;
-    model->now_us += 125;
-    refresh(model);
+    bme280_model_t *model = context;
+    if (!length || length > sizeof model->registers - reg)
+        return false;
+
+    update(model);
+    if (reg == PRESS && model->fail_data_read)
+    {
+        model->fail_data_read = false;
+        memset(buffer, 0xff, length);
+        return false;
+    }
+    model->registers[CHIP_ID] = model->chip_id;
+    memcpy(buffer, model->registers + reg, length);
+    return true;
+}
+
+bool bme280_model_write(void *context, uint8_t reg, const uint8_t *data, size_t size)
+{
+    bme280_model_t *model = context;
+    if (size != 1)
+        return false;
+
+    update(model);
+    if (reg == RESET && data[0] == 0xb6)
+    {
+        reset_registers(model);
+        model->registers[STATUS] = IM_UPDATE;
+        model->ready_at_us = model->now_us + RESET_US;
+        return true;
+    }
+    if (model->registers[STATUS] != 0)
+        return true;
+
+    switch (reg)
+    {
+    case CONFIG:
+    case CTRL_HUM:
+        model->registers[reg] = data[0];
+        return true;
+    case CTRL_MEAS:
+        if ((data[0] & MODE_MASK) == MODE_MASK)
+            return false;
+        model->registers[reg] = data[0];
+        if (data[0] & MODE_MASK)
+        {
+            model->registers[STATUS] = MEASURING;
+            model->ready_at_us = model->now_us + MEASUREMENT_US;
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint64_t bme280_model_time_us(void *context)
+{
+    bme280_model_t *model = context;
+    model->now_us += CLOCK_STEP_US;
+    update(model);
     return model->now_us;
 }
 
-bool model_read(void *ctx, uint8_t reg, uint8_t *buffer, size_t length)
+void bme280_model_log(void *context, const char *message)
 {
-    bme280_model_t *model = ctx;
-    ++model->calls;
-    model->now_us += 125;
-    refresh(model);
-    if (model->fail_read || length == 0 || length > 256u - reg)
-        return false;
-    if (reg == 0xE1 && model->fail_next_calibration_read)
-    {
-        model->fail_next_calibration_read = false;
-        return false;
-    }
-    if (reg == 0xF7 && model->fail_next_data_read)
-    {
-        model->fail_next_data_read = false;
-        return false;
-    }
-    memcpy(buffer, model->regs + reg, length);
-    return true;
-}
-
-bool model_write(void *ctx, uint8_t reg, const uint8_t *data, size_t size)
-{
-    bme280_model_t *model = ctx;
-    ++model->writes;
-    model->now_us += 125;
-    refresh(model);
-    if (model->fail_write || data == NULL || size == 0 || size > 256u - reg)
-        return false;
-    memcpy(model->regs + reg, data, size);
-    if (reg == 0xE0 && data[0] == 0xB6)
-    {
-        model->resetting = true;
-        model->reset_finish_us = model->now_us + 1500;
-        model->regs[0xF3] = 0x01;
-        model->regs[0xF2] = 0x00;
-        model->regs[0xF4] = 0x00;
-        model->regs[0xF5] = 0x00;
-        model->measuring = false;
-    }
-    if (reg == 0xF4 && (data[0] & 0x03u) == 0x01u)
-    {
-        model->measuring = true;
-        model->measurement_finish_us = model->now_us + 7500;
-        model->regs[0xF3] |= 0x08;
-    }
-    return true;
-}
-
-void model_log(void *ctx, const char *message)
-{
-    bme280_model_t *model = ctx;
-    ++model->log_calls;
-    strncpy(model->last_log, message, sizeof(model->last_log) - 1);
-    model->last_log[sizeof(model->last_log) - 1] = '\0';
-}
-static void set_le16(bme280_model_t *model, unsigned addr, uint16_t value)
-{
-    model->regs[addr] = (uint8_t)value;
-    model->regs[addr + 1] = (uint8_t)(value >> 8);
-}
-
-void model_seed_calibration(bme280_model_t *model)
-{
-    set_le16(model, 0x88, 27504);
-    set_le16(model, 0x8A, 26435);
-    set_le16(model, 0x8C, (uint16_t)(int16_t)-1000);
-    set_le16(model, 0x8E, 36477);
-    set_le16(model, 0x90, (uint16_t)(int16_t)-10685);
-    set_le16(model, 0x92, 3024);
-    set_le16(model, 0x94, 2855);
-    set_le16(model, 0x96, 140);
-    set_le16(model, 0x98, (uint16_t)(int16_t)-7);
-    set_le16(model, 0x9A, 15500);
-    set_le16(model, 0x9C, (uint16_t)(int16_t)-14600);
-    set_le16(model, 0x9E, 6000);
-    model->regs[0xA1] = 75;
-    set_le16(model, 0xE1, 362);
-    model->regs[0xE3] = 0;
-    model->regs[0xE4] = 300 >> 4;
-    model->regs[0xE5] = (uint8_t)(((uint16_t)-50 & 0x000Fu) << 4) |
-                        (uint8_t)(300 & 0x0F);
-    model->regs[0xE6] = (uint8_t)(((uint16_t)-50 & 0x0FFFu) >> 4);
-    model->regs[0xE7] = (uint8_t)(int8_t)-10;
-    model->reference_humidity = 25000;
+    bme280_model_t *model = context;
+    snprintf(model->last_message, sizeof model->last_message, "%s", message);
 }

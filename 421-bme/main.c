@@ -2,7 +2,6 @@
 #include "platform/platform.h"
 #include "stdio-text-protocol/stdio-text-protocol.h"
 #include <stddef.h>
-#include "logic.h"
 
 int main(void)
 {
@@ -13,6 +12,5 @@ int main(void)
         const command_t *command = stdio_text_protocol_handle();
         if (command != NULL)
             api_handle(command);
-        logic_handle();
     }
 }

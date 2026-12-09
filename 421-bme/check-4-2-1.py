@@ -1,115 +1,108 @@
-"""Stage 4.2.1: verify real USB/I2C exchange; write a log only on success.
+"""Проверка 4.2.1 инициализации BME280 по USB. Нужен pyserial."""
 
-Run: py -3 check-4-2-1.py [--address 0x76|0x77] [--port COM3]
-Requires: pyserial, real RP2040 Pico flashed with 421_bme.uf2.
-"""
 import argparse
-import re
-import sys
-import time
 from datetime import datetime
+import re
+import time
 from pathlib import Path
 
-try:
-    import serial
-    from serial.tools import list_ports
-except ImportError:
-    raise SystemExit("Не найден pyserial; используй Python с библиотекой из практики 4.1")
-
-OUTPUT = Path(__file__).with_name("device-4-2-1.log")
-VID, PID = 0x2E8A, 0x000A
+import serial
+from serial.tools import list_ports
 
 
-def locate_pico(port_name=None):
-    boards = [p for p in list_ports.comports() if p.vid == VID and p.pid == PID]
-    if port_name:
-        boards = [p for p in boards if p.device.lower() == port_name.lower()]
-    if len(boards) != 1:
-        raise RuntimeError(f"Найдено устройств Pico: {len(boards)}; уточни порт через --port COM3")
-    return boards[0]
+STATUS = r"BME280_[A-Z_]+(?: .*)?"
 
 
-class Terminal:
-    def __init__(self, stream):
-        self.stream = stream
-        self.start = time.monotonic()
-        self.log = []
+class Check:
+    def __init__(self, port, log, address):
+        self.port = port
+        self.log = log
+        self.address = address
+        self.free = "0x77" if address == "0x76" else "0x76"
+        self.started = time.monotonic()
 
-    def line(self, direction, message):
-        line = f"{time.monotonic() - self.start:9.3f} {direction} {message}"
-        self.log.append(line)
+    def record(self, line):
         print(line)
+        elapsed = time.monotonic() - self.started
+        print(f"{elapsed:8.3f} {line}", file=self.log, flush=True)
 
-    def command(self, message, expected, timeout=4.0):
-        """Send one command, collect all echoes/diagnostics until exact reply."""
-        self.stream.reset_input_buffer()
-        self.line("-->", message)
-        self.stream.write((message + "\r").encode("ascii"))
-        self.stream.flush()
-        deadline = time.monotonic() + timeout
-        buffer = ""
+    def read(self):
+        line = self.port.readline().decode("utf-8", errors="replace").strip()
+        if line:
+            self.record(f"<-- {line}")
+        return line
+
+    def command(self, command, expected="BME280_OK", message=None):
+        self.record(f"--> {command}")
+        self.port.write((command + "\n").encode("ascii"))
+        deadline = time.monotonic() + 2
+        observed = False
         while time.monotonic() < deadline:
-            chunk = self.stream.read(512)
-            if not chunk:
-                continue
-            buffer += chunk.decode("utf-8", errors="replace")
-            while "\n" in buffer:
-                raw, buffer = buffer.split("\n", 1)
-                line = raw.replace("\r", "").strip()
-                if not line:
-                    continue
-                self.line("<--", line)
-                if line == expected:
-                    return
-                if line.startswith("BME280_") and line != expected:
-                    raise RuntimeError(f"Команда {message}: ожидали {expected!r}, получили {line!r}")
-        raise TimeoutError(f"Команда {message}: нет ответа {expected!r}")
+            line = self.read()
+            if line == message:
+                observed = True
+            if re.fullmatch(STATUS, line):
+                match = re.fullmatch(expected, line)
+                if not match or (message is not None and not observed):
+                    raise ValueError(f"{command} → {line}. Ожидалось {expected}")
+                return match
+        raise ValueError(f"Нет ответа на {command}")
+
+    def init(self):
+        self.command("bme_init " + self.address)
+
+    def fail_init(self):
+        self.command("bme_init " + self.free, "BME280_IO_ERROR",
+                     "Не удалось прочитать регистр ID")
+
+
+def check_init(check):
+    check.command("bme_id", "BME280_NOT_INITIALIZED")
+    check.command("read_regs 0xD0 1", "BME280_NOT_INITIALIZED")
+    check.init()
+    check.command("bme_id")
+    check.command("read_regs 0xD0 1", "BME280_OK 0x60")
+    check.fail_init()
+    check.command("read_regs 0xD0 1", "BME280_NOT_INITIALIZED")
+    check.init()
+    check.command("read_regs 0xD0 1", "BME280_OK 0x60")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Аппаратная проверка 4.2.1")
-    parser.add_argument("--address", default="0x76", choices=("0x76", "0x77"))
-    parser.add_argument("--port", help="Порт USB CDC, например COM3")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", help="Порт Pico, если найдено несколько плат")
+    parser.add_argument("--address", choices=("0x76", "0x77"), default="0x76")
     args = parser.parse_args()
-    good = args.address
-    bad = "0x77" if good == "0x76" else "0x76"
-    board = locate_pico(args.port)
-    sn = (board.serial_number or "").strip()
-    if not re.fullmatch(r"[0-9a-fA-F]{8,}", sn):
-        raise RuntimeError("Не удалось определить серийный номер Pico")
 
-    with serial.Serial(board.device, 115200, timeout=0.12, write_timeout=2) as stream:
-        # Reset Pico by unplugging/replugging before this script.
-        time.sleep(1.1)
-        stream.reset_input_buffer()
-        tm = Terminal(stream)
-        tm.command("bme_id", "BME280_NOT_INITIALIZED")
-        tm.command("read_regs 0xD0 1", "BME280_NOT_INITIALIZED")
-        tm.command(f"bme_init {good}", "BME280_OK")
-        tm.command("bme_id", "BME280_OK")
-        tm.command("read_regs 0xD0 1", "BME280_OK 0x60")
-        tm.command(f"bme_init {bad}", "BME280_IO_ERROR")
-        tm.command("read_regs 0xD0 1", "BME280_NOT_INITIALIZED")
-        tm.command(f"bme_init {good}", "BME280_OK")
-        tm.command("read_regs 0xD0 1", "BME280_OK 0x60")
+    ports = [p for p in list_ports.comports()
+             if (p.vid, p.pid) == (0x2e8a, 0x000a)
+             and (args.port is None or p.device == args.port)]
+    if len(ports) != 1:
+        parser.error("Нужна одна подключённая Pico. При нескольких платах укажите --port.")
 
-    header = [
-        "задание: 4.2.1",
-        "проект: 421-bme",
-        "устройство: 2e8a:000a",
-        "серийный номер: " + sn,
-        "порт: " + board.device,
-        "начало: " + datetime.now().isoformat(timespec="seconds"),
-    ]
-    tm.line("", "Проверка 4.2.1 пройдена")
-    OUTPUT.write_text("\n".join(header + tm.log) + "\n", encoding="utf-8")
-    print("Проверка 4.2.1 пройдена")
-    print("Обмен записан в device-4-2-1.log")
+    board = ports[0]
+    path = Path("device-4-2-1.log")
+    try:
+        with serial.Serial(board.device, timeout=0.1, write_timeout=1) as port, \
+                path.open("w", encoding="utf-8") as log:
+            print("задание: 4.2.1\nпроект: 421-bme", file=log)
+            print(f"устройство: {board.vid:04x}:{board.pid:04x}", file=log)
+            print(f"серийный номер: {board.serial_number}", file=log)
+            print(f"порт: {board.device}", file=log)
+            print(f"начало: {datetime.now().isoformat(timespec='seconds')}", file=log)
+            time.sleep(0.2)
+            port.reset_input_buffer()
+            check = Check(port, log, args.address)
+            try:
+                check_init(check)
+            except ValueError as error:
+                check.record(f"Проверка прервана. {error}")
+                raise
+            check.record("Проверка 4.2.1 пройдена")
+    except (ValueError, serial.SerialException) as error:
+        raise SystemExit(str(error)) from error
+    print(f"Обмен записан в {path}")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (RuntimeError, TimeoutError, serial.SerialException) as exc:
-        print("ПРОВЕРКА НЕ ПРОЙДЕНА:", exc, file=sys.stderr)
-        sys.exit(1)
+    main()

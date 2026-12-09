@@ -1,31 +1,23 @@
 #pragma once
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
 typedef struct {
-    uint8_t regs[256];
-    bool fail_read;
-    bool fail_write;
-    bool fail_next_data_read;
-    bool fail_next_calibration_read;
-    bool use_reference_sample;
-    uint16_t reference_humidity;
-    bool freeze_measurement;
-    bool freeze_reset;
-    unsigned calls;
-    unsigned writes;
-    unsigned log_calls;
-    unsigned sample_count;
+    uint8_t registers[256];
     uint64_t now_us;
-    uint64_t reset_finish_us;
-    uint64_t measurement_finish_us;
-    bool resetting;
-    bool measuring;
-    char last_log[128];
+    uint64_t ready_at_us;
+    char last_message[96];
+
+    uint8_t chip_id;
+    uint16_t next_humidity;
+    bool fail_data_read;
+    bool measurement_stuck;
 } bme280_model_t;
 
-void model_seed_calibration(bme280_model_t *model);
-bool model_read(void *ctx, uint8_t reg, uint8_t *buffer, size_t length);
-bool model_write(void *ctx, uint8_t reg, const uint8_t *data, size_t size);
-uint64_t model_time_us(void *ctx);
-void model_log(void *ctx, const char *message);
+void bme280_model_init(bme280_model_t *model);
+bool bme280_model_read(void *context, uint8_t reg, uint8_t *buffer, size_t length);
+bool bme280_model_write(void *context, uint8_t reg, const uint8_t *data, size_t size);
+uint64_t bme280_model_time_us(void *context);
+void bme280_model_log(void *context, const char *message);
